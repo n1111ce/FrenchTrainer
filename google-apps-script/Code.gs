@@ -1,8 +1,10 @@
 /**
  * French Arcade — Google Apps Script Pure JSON Backend
  *
- * Expects to be bound to (or pointing at) the Google Sheet "FrenchTest1"
- * with sibling Drive folders:
+ * Tailored to the 8-tab "FrenchTest1" Google Sheet:
+ *   Dashboard, Vocab_Bank, Topics_Roadmap, Queue_New, Queue_Review,
+ *   Daily_Log, SRS_Config, Games_Config
+ * and sibling Drive folders:
  *   - Image_Grids/   (PNG/JPG sprite sheets referenced in Sprite_Sheet)
  *   - Daily_Games/   (Daily AI-generated .html mini-games, e.g. 2026-12-06.html)
  *
@@ -11,18 +13,20 @@
  *   Execute as: Me
  *   Who has access: Anyone
  *
- * Optional security:
+ * Security (recommended):
  *   In Apps Script Project Settings -> Script Properties, add:
- *     API_KEY = your-secret-token
- *   Then paste the same token into French Arcade -> Settings.
+ *     API_KEY = your-strong-random-secret
+ *   Then paste the same token into French Arcade -> Settings on your phone.
  */
 
 const CONFIG = {
   SPREADSHEET_NAME: 'FrenchTest1',
   DASHBOARD_TAB: 'Dashboard',
-  VOCAB_TAB_CANDIDATES: ['Vocab_Master', 'Vocabulary', 'Vocab'],
+  VOCAB_TAB: 'Vocab_Bank',
+  QUEUE_NEW_TAB: 'Queue_New',
+  QUEUE_REVIEW_TAB: 'Queue_Review',
   SRS_CONFIG_TAB: 'SRS_Config',
-  SESSION_LOG_TAB: 'Session_Log',
+  DAILY_LOG_TAB: 'Daily_Log',
   IMAGE_GRIDS_FOLDER: 'Image_Grids',
   DAILY_GAMES_FOLDER: 'Daily_Games',
   MAX_NEW_PER_DAY: 10,
@@ -62,7 +66,6 @@ function getParentFolder(ss) {
 function findChildFolder(parent, name) {
   const folders = parent.getFoldersByName(name);
   if (folders.hasNext()) return folders.next();
-  // Fallback: global search by folder name
   const globalFolders = DriveApp.getFoldersByName(name);
   return globalFolders.hasNext() ? globalFolders.next() : null;
 }
@@ -91,14 +94,6 @@ function readSheetAsObjects(sheet) {
     rows.push(obj);
   }
   return rows;
-}
-
-function getVocabSheet(ss) {
-  for (let i = 0; i < CONFIG.VOCAB_TAB_CANDIDATES.length; i++) {
-    const sheet = ss.getSheetByName(CONFIG.VOCAB_TAB_CANDIDATES[i]);
-    if (sheet) return sheet;
-  }
-  return null;
 }
 
 function normalizeVocabRow(row) {
@@ -161,7 +156,6 @@ function loadLatestDailyGame(parentFolder) {
     };
   }
 
-  // Fallback: pick the most recently updated .html file in Daily_Games/
   let latestFile = null;
   const iter = folder.getFiles();
   while (iter.hasNext()) {
@@ -198,23 +192,49 @@ function doGet(e) {
       };
     });
 
-    const vocabRows = readSheetAsObjects(getVocabSheet(ss))
+    const allVocab = readSheetAsObjects(ss.getSheetByName(CONFIG.VOCAB_TAB))
       .map(normalizeVocabRow)
       .filter(function (v) { return v.ID && v.French; });
 
-    const queueNew = vocabRows
-      .filter(function (v) { return v.SRS_Box === 0; })
-      .slice(0, CONFIG.MAX_NEW_PER_DAY);
+    // Prefer dedicated Queue_New and Queue_Review tabs; fall back to Vocab_Bank filtering if empty
+    let queueNew = readSheetAsObjects(ss.getSheetByName(CONFIG.QUEUE_NEW_TAB))
+      .map(normalizeVocabRow)
+      .filter(function (v) { return v.ID && v.French; });
 
-    const queueReview = vocabRows
-      .filter(function (v) {
-        return v.SRS_Box > 0 && (!v.Next_Review || v.Next_Review <= todayStr);
-      })
-      .sort(function (a, b) {
-        if (a.SRS_Box !== b.SRS_Box) return a.SRS_Box - b.SRS_Box;
-        return b.Miss_Count - a.Miss_Count;
-      })
-      .slice(0, CONFIG.MAX_REVIEW_PER_DAY);
+    if (queueNew.length === 0) {
+      queueNew = allVocab
+        .filter(function (v) { return v.SRS_Box === 0; })
+        .slice(0, CONFIG.MAX_NEW_PER_DAY);
+    }
+
+    let queueReview = readSheetAsObjects(ss.getSheetByName(CONFIG.QUEUE_REVIEW_TAB))
+      .map(normalizeVocabRow)
+      .filter(function (v) { return v.ID && v.French; });
+
+    if (queueReview.length === 0) {
+      const newIdSet = {};
+      queueNew.forEach(function (item) { newIdSet[item.ID] = true; });
+      queueReview = allVocab
+        .filter(function (v) {
+          return !newIdSet[v.ID] && v.SRS_Box > 0 && (!v.Next_Review || v.Next_Review <= todayStr);
+        })
+        .sort(function (a, b) {
+          if (a.SRS_Box !== b.SRS_Box) return a.SRS_Box - b.SRS_Box;
+          return b.Miss_Count - a.Miss_Count;
+        })
+        .slice(0, CONFIG.MAX_REVIEW_PER_DAY);
+
+      // If nothing is strictly due today, include lowest-box non-new items so 5x5 Refill Match stays full
+      if (queueReview.length === 0) {
+        queueReview = allVocab
+          .filter(function (v) { return !newIdSet[v.ID]; })
+          .sort(function (a, b) {
+            if (a.SRS_Box !== b.SRS_Box) return a.SRS_Box - b.SRS_Box;
+            return b.Miss_Count - a.Miss_Count;
+          })
+          .slice(0, CONFIG.MAX_REVIEW_PER_DAY);
+      }
+    }
 
     const sprites = loadSpritesForItems(parentFolder, queueNew.concat(queueReview));
     const daily = loadLatestDailyGame(parentFolder);
@@ -253,6 +273,15 @@ function doPost(e) {
     const now = new Date();
     const todayStr = Utilities.formatDate(now, tz, 'yyyy-MM-dd');
 
+    // Read Active_Topic from Dashboard for Daily_Log
+    let activeTopic = 'General';
+    const dashboardRows = readSheetAsObjects(ss.getSheetByName(CONFIG.DASHBOARD_TAB));
+    dashboardRows.forEach(function (r) {
+      if (String(r.Metric || '').toLowerCase() === 'active_topic' && r.Value) {
+        activeTopic = String(r.Value);
+      }
+    });
+
     // Build SRS interval lookup
     const intervalMap = { 0: 0, 1: 1, 2: 3, 3: 7, 4: 14, 5: 30, 6: 90 };
     const srsRows = readSheetAsObjects(ss.getSheetByName(CONFIG.SRS_CONFIG_TAB));
@@ -262,8 +291,8 @@ function doPost(e) {
       if (!isNaN(box) && !isNaN(days)) intervalMap[box] = days;
     });
 
-    // Update Vocab sheet Leitner SRS columns
-    const vocabSheet = getVocabSheet(ss);
+    // Update Vocab_Bank Leitner SRS columns
+    const vocabSheet = ss.getSheetByName(CONFIG.VOCAB_TAB);
     let updatedCount = 0;
     if (vocabSheet) {
       const range = vocabSheet.getDataRange();
@@ -310,31 +339,30 @@ function doPost(e) {
       }
     }
 
-    // Append to Session_Log tab
-    let logSheet = ss.getSheetByName(CONFIG.SESSION_LOG_TAB);
+    // Append to Daily_Log matching its 7-column schema:
+    // Date | Topic | New_Items_Added | Reviews_Completed | Accuracy_Pct | Struggled_IDs | Notes
+    let logSheet = ss.getSheetByName(CONFIG.DAILY_LOG_TAB);
     if (!logSheet) {
-      logSheet = ss.insertSheet(CONFIG.SESSION_LOG_TAB);
+      logSheet = ss.insertSheet(CONFIG.DAILY_LOG_TAB);
       logSheet.appendRow([
-        'Timestamp',
         'Date',
-        'Game_Name',
-        'Accuracy',
-        'Completed_Count',
-        'New_Count',
+        'Topic',
+        'New_Items_Added',
+        'Reviews_Completed',
+        'Accuracy_Pct',
         'Struggled_IDs',
-        'Completed_IDs',
+        'Notes',
       ]);
     }
 
     logSheet.appendRow([
-      now.toISOString(),
       todayStr,
-      gameName,
-      accuracy,
-      completedIds.length,
+      activeTopic,
       newCount,
-      struggledIds.join(', '),
-      completedIds.join(', '),
+      Math.max(0, completedIds.length - newCount),
+      accuracy + '%',
+      struggledIds.length > 0 ? struggledIds.join(', ') : 'None',
+      'Played: ' + gameName,
     ]);
 
     return jsonResponse({
