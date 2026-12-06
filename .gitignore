@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+*.local
+
+# Env files
+.env
+.env.local
+.env.*.local
+
+# Android build artifacts (keep android/ project config, ignore generated builds)
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+android/app/src/main/assets/public/
+android/app/src/main/assets/capacitor.config.json
+android/app/src/main/assets/capacitor.plugins.json
+*.keystore
+*.jks
+*.apk
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.log

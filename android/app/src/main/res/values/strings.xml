@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">French Arcade</string>
+    <string name="title_activity_main">French Arcade</string>
+    <string name="package_name">com.frencharcade.app</string>
+    <string name="custom_url_scheme">com.frencharcade.app</string>
+</resources>
