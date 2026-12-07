@@ -1,4 +1,4 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { CapacitorUpdater } from '@capgo/capacitor-updater';
 import type { OtaManifest, OtaStatus } from '../types';
 
@@ -37,6 +37,24 @@ export async function getActiveBundleVersion(): Promise<string> {
   }
 }
 
+async function fetchManifest(url: string): Promise<OtaManifest> {
+  if (Capacitor.isNativePlatform()) {
+    const res = await CapacitorHttp.get({ url });
+    if (res.status < 200 || res.status >= 400) {
+      throw new Error(`No OTA release found (HTTP ${res.status})`);
+    }
+    return typeof res.data === 'string'
+      ? (JSON.parse(res.data) as OtaManifest)
+      : (res.data as OtaManifest);
+  }
+
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error(`No OTA release found (HTTP ${res.status})`);
+  }
+  return (await res.json()) as OtaManifest;
+}
+
 export async function checkAndApplyOtaUpdate(
   onProgress?: (status: OtaStatus) => void
 ): Promise<OtaStatus> {
@@ -52,15 +70,7 @@ export async function checkAndApplyOtaUpdate(
   });
 
   try {
-    const res = await fetch(`${OTA_MANIFEST_URL}?t=${Date.now()}`, {
-      cache: 'no-store',
-    });
-
-    if (!res.ok) {
-      throw new Error(`No OTA release found (HTTP ${res.status})`);
-    }
-
-    const manifest = (await res.json()) as OtaManifest;
+    const manifest = await fetchManifest(`${OTA_MANIFEST_URL}?t=${Date.now()}`);
     if (!manifest.version || !manifest.url) {
       throw new Error('Invalid ota-manifest.json');
     }

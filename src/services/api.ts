@@ -1,3 +1,4 @@
+import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { MOCK_API_RESPONSE } from '../data/mockData';
 import type { ApiResponse, GameResultPayload, QueuedSubmission } from '../types';
 import { cacheSprites, getCachedSprites } from './spriteCache';
@@ -5,12 +6,60 @@ import { loadOfflineQueue, saveOfflineQueue } from './storage';
 
 const LAST_DATA_KEY = 'french_arcade_last_payload_v1';
 
-function buildEndpointUrl(baseUrl: string, apiKey: string): string {
+function buildEndpointUrl(baseUrl: string, apiKey: string, bustCache = false): string {
   const trimmed = baseUrl.trim();
   if (!trimmed) return '';
-  if (!apiKey.trim()) return trimmed;
+  const params: string[] = [];
+  if (apiKey.trim()) {
+    params.push(`key=${encodeURIComponent(apiKey.trim())}`);
+  }
+  if (bustCache) {
+    params.push(`_t=${Date.now()}`);
+  }
+  if (params.length === 0) return trimmed;
   const separator = trimmed.includes('?') ? '&' : '?';
-  return `${trimmed}${separator}key=${encodeURIComponent(apiKey.trim())}`;
+  return `${trimmed}${separator}${params.join('&')}`;
+}
+
+function parseJsonBody(raw: unknown): Record<string, unknown> {
+  if (raw && typeof raw === 'object') {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('<')) {
+      throw new Error(
+        'Apps Script returned HTML instead of JSON. Ensure Code.gs is updated and deployed with Who has access: Anyone.'
+      );
+    }
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  }
+  throw new Error('Empty response from Apps Script');
+}
+
+async function nativeAwareGetJson(url: string): Promise<Record<string, unknown>> {
+  if (Capacitor.isNativePlatform()) {
+    const res = await CapacitorHttp.get({
+      url,
+      connectTimeout: 20000,
+      readTimeout: 25000,
+    });
+    if (res.status < 200 || res.status >= 400) {
+      throw new Error(`HTTP ${res.status} from Apps Script`);
+    }
+    return parseJsonBody(res.data);
+  }
+
+  // Plain GET without extra headers so Google Apps Script never sees a CORS preflight
+  const response = await fetch(url, {
+    method: 'GET',
+    redirect: 'follow',
+  });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} from Apps Script`);
+  }
+  const text = await response.text();
+  return parseJsonBody(text);
 }
 
 export interface FetchDataResult {
@@ -34,17 +83,11 @@ export async function fetchAppData(apiUrl: string, apiKey = ''): Promise<FetchDa
   }
 
   try {
-    const endpoint = buildEndpointUrl(apiUrl, apiKey);
-    const response = await fetch(endpoint, {
-      method: 'GET',
-      cache: 'no-store',
-    });
+    const endpoint = buildEndpointUrl(apiUrl, apiKey, true);
+    const json = (await nativeAwareGetJson(endpoint)) as Partial<ApiResponse> & {
+      error?: string;
+    };
 
-    if (!response.ok) {
-      throw new Error(`HTTP ${response.status} from Apps Script`);
-    }
-
-    const json = (await response.json()) as Partial<ApiResponse> & { error?: string };
     if (json.error) {
       throw new Error(json.error);
     }
@@ -65,7 +108,6 @@ export async function fetchAppData(apiUrl: string, apiKey = ''): Promise<FetchDa
     };
 
     try {
-      // Cache non-sprite payload in localStorage for instant offline fallback
       const { sprites: _omit, ...withoutSprites } = merged;
       localStorage.setItem(LAST_DATA_KEY, JSON.stringify(withoutSprites));
     } catch {
@@ -76,7 +118,6 @@ export async function fetchAppData(apiUrl: string, apiKey = ''): Promise<FetchDa
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Network error';
 
-    // Try last live snapshot before falling back to demo data
     try {
       const raw = localStorage.getItem(LAST_DATA_KEY);
       if (raw) {
@@ -107,14 +148,31 @@ async function postPayloadDirect(
   apiKey: string,
   payload: GameResultPayload
 ): Promise<void> {
-  const endpoint = buildEndpointUrl(apiUrl, apiKey);
+  const endpoint = buildEndpointUrl(apiUrl, apiKey, false);
+
+  if (Capacitor.isNativePlatform()) {
+    const res = await CapacitorHttp.post({
+      url: endpoint,
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      data: JSON.stringify(payload),
+      connectTimeout: 20000,
+      readTimeout: 25000,
+    });
+    if (res.status < 200 || res.status >= 400) {
+      throw new Error(`HTTP ${res.status} while syncing results`);
+    }
+    return;
+  }
+
   const res = await fetch(endpoint, {
     method: 'POST',
-    // text/plain avoids CORS preflight OPTIONS requests on Google Apps Script
     headers: {
       'Content-Type': 'text/plain;charset=utf-8',
     },
     body: JSON.stringify(payload),
+    redirect: 'follow',
   });
 
   if (!res.ok) {

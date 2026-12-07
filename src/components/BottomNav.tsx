@@ -27,7 +27,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({
   return (
     <nav
       aria-label="Primary Navigation"
-      className="fixed bottom-0 inset-x-0 z-40 bg-white/90 dark:bg-[#090A0E]/92 backdrop-blur-xl border-t border-slate-200/80 dark:border-amoled-border pb-safe"
+      className="fixed bottom-0 inset-x-0 z-40 bg-white/95 dark:bg-[#090A0E]/95 backdrop-blur-xl border-t border-slate-200/80 dark:border-amoled-border pb-safe"
     >
       <div className="max-w-lg mx-auto grid grid-cols-4 px-2 py-1.5 gap-1">
         {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
