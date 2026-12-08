@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowRight, CheckCircle2, RotateCcw, Volume2, XCircle } from 'lucide-react';
 import type { GameSessionResult, VocabItem } from '../types';
 import { SpriteIcon } from '../components/SpriteIcon';
+import { GameHud } from '../components/GameHud';
 import { hapticError, hapticSuccess, hapticTap } from '../services/haptics';
 import { speakFrench } from '../services/speech';
 import { normalizeFrench, shuffle, tokenizeFrenchPhrase } from '../utils/french';
@@ -12,6 +13,7 @@ interface PhraseBuilderGameProps {
   queueReview: VocabItem[];
   sprites: Record<string, string>;
   onComplete: (result: GameSessionResult) => void;
+  onProgressUpdate?: (partial: GameSessionResult) => void;
 }
 
 interface WordTile {
@@ -22,11 +24,22 @@ interface WordTile {
 
 const FALLBACK_DECOYS = ['toujours', 'jamais', 'beaucoup', 'avec', 'sans', 'très', 'bien', 'encore'];
 
+function getTierConfig(index: number) {
+  if (index < 2) {
+    return { label: 'Tier 1 • 1 Decoy', decoyCount: 1, timerSeconds: null as number | null };
+  }
+  if (index < 4) {
+    return { label: 'Tier 2 • 2 Decoys • 25s', decoyCount: 2, timerSeconds: 25 };
+  }
+  return { label: 'Tier 3 • 3 Decoys • 20s', decoyCount: 3, timerSeconds: 20 };
+}
+
 export const PhraseBuilderGame: React.FC<PhraseBuilderGameProps> = ({
   queueNew,
   queueReview,
   sprites,
   onComplete,
+  onProgressUpdate,
 }) => {
   const allPool = useMemo(() => {
     const map = new Map<string, VocabItem>();
@@ -35,9 +48,7 @@ export const PhraseBuilderGame: React.FC<PhraseBuilderGameProps> = ({
   }, [queueNew, queueReview]);
 
   const deck = useMemo(() => {
-    const phrasesAndSayings = allPool.filter(
-      (i) => i.Type === 'Phrase' || i.Type === 'Saying'
-    );
+    const phrasesAndSayings = allPool.filter((i) => i.Type === 'Phrase' || i.Type === 'Saying');
     const multiWord = allPool.filter((i) => tokenizeFrenchPhrase(i.French).length >= 2);
     const source =
       phrasesAndSayings.length > 0
@@ -52,19 +63,42 @@ export const PhraseBuilderGame: React.FC<PhraseBuilderGameProps> = ({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [checked, setChecked] = useState(false);
   const [isCorrect, setIsCorrect] = useState(false);
+  const [timedOut, setTimedOut] = useState(false);
 
   const [correctCount, setCorrectCount] = useState(0);
+  const [streak, setStreak] = useState(0);
   const [struggledIds, setStruggledIds] = useState<string[]>([]);
   const [completedIds, setCompletedIds] = useState<string[]>([]);
 
   const current = deck[index];
+  const tier = getTierConfig(index);
+  const [timeLeft, setTimeLeft] = useState<number | null>(tier.timerSeconds);
+
+  useEffect(() => {
+    setTimeLeft(tier.timerSeconds);
+    setTimedOut(false);
+  }, [index, tier.timerSeconds]);
+
+  useEffect(() => {
+    if (tier.timerSeconds === null || checked) return;
+    const id = window.setInterval(() => {
+      setTimeLeft((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          window.clearInterval(id);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [index, tier.timerSeconds, checked]);
 
   const { targetTokens, bankTiles } = useMemo(() => {
     if (!current) return { targetTokens: [], bankTiles: [] };
     const tokens = tokenizeFrenchPhrase(current.French);
     const lowerTarget = new Set(tokens.map((t) => t.toLowerCase()));
 
-    // Gather smart decoys from other vocabulary items
     const otherWords = shuffle(
       allPool
         .filter((i) => i.ID !== current.ID)
@@ -77,7 +111,7 @@ export const PhraseBuilderGame: React.FC<PhraseBuilderGameProps> = ({
       if (!lowerTarget.has(w.toLowerCase()) && !uniqueDecoys.includes(w)) {
         uniqueDecoys.push(w);
       }
-      if (uniqueDecoys.length === 2) break;
+      if (uniqueDecoys.length === tier.decoyCount) break;
     }
 
     const tiles: WordTile[] = [
@@ -89,7 +123,42 @@ export const PhraseBuilderGame: React.FC<PhraseBuilderGameProps> = ({
       targetTokens: tokens,
       bankTiles: shuffle(tiles),
     };
-  }, [current, allPool]);
+  }, [current, allPool, tier.decoyCount]);
+
+  const buildResult = (
+    nextCorrect: number,
+    nextStruggled: string[],
+    nextCompleted: string[],
+    answeredTotal: number
+  ): GameSessionResult => {
+    const newIds = new Set(queueNew.map((i) => i.ID));
+    return {
+      gameName: 'Phrase & Saying Builder',
+      accuracy: answeredTotal > 0 ? Math.round((nextCorrect / answeredTotal) * 100) : 100,
+      struggledIds: nextStruggled,
+      completedIds: nextCompleted,
+      newCount: nextCompleted.filter((id) => newIds.has(id)).length,
+      totalQuestions: answeredTotal,
+      correctCount: nextCorrect,
+    };
+  };
+
+  // Auto-fail if per-phrase timer hits 0
+  useEffect(() => {
+    if (timeLeft === 0 && !checked && current) {
+      setTimedOut(true);
+      setChecked(true);
+      setIsCorrect(false);
+      setStreak(0);
+      const nextCompleted = Array.from(new Set([...completedIds, current.ID]));
+      const nextStruggled = Array.from(new Set([...struggledIds, current.ID]));
+      setCompletedIds(nextCompleted);
+      setStruggledIds(nextStruggled);
+      void hapticError();
+      void speakFrench(current.French);
+      onProgressUpdate?.(buildResult(correctCount, nextStruggled, nextCompleted, index + 1));
+    }
+  }, [timeLeft, checked, current]);
 
   if (!current) {
     return (
@@ -121,55 +190,50 @@ export const PhraseBuilderGame: React.FC<PhraseBuilderGameProps> = ({
 
     setChecked(true);
     setIsCorrect(ok);
-    setCompletedIds((prev) => Array.from(new Set([...prev, current.ID])));
+    const nextCompleted = Array.from(new Set([...completedIds, current.ID]));
+    setCompletedIds(nextCompleted);
+
+    let nextCorrect = correctCount;
+    let nextStruggled = struggledIds;
 
     if (ok) {
-      setCorrectCount((c) => c + 1);
+      nextCorrect = correctCount + 1;
+      setCorrectCount(nextCorrect);
+      setStreak((s) => s + 1);
       void hapticSuccess();
     } else {
-      setStruggledIds((prev) => Array.from(new Set([...prev, current.ID])));
+      nextStruggled = Array.from(new Set([...struggledIds, current.ID]));
+      setStruggledIds(nextStruggled);
+      setStreak(0);
       void hapticError();
     }
+    onProgressUpdate?.(buildResult(nextCorrect, nextStruggled, nextCompleted, index + 1));
     void speakFrench(current.French);
   };
 
   const handleNext = () => {
     void hapticTap();
     if (index + 1 >= deck.length) {
-      const accuracy = Math.round((correctCount / deck.length) * 100);
-      const newIds = new Set(queueNew.map((i) => i.ID));
-      onComplete({
-        gameName: 'Phrase & Saying Builder',
-        accuracy,
-        struggledIds,
-        completedIds,
-        newCount: completedIds.filter((id) => newIds.has(id)).length,
-        totalQuestions: deck.length,
-        correctCount,
-      });
+      onComplete(buildResult(correctCount, struggledIds, completedIds, deck.length));
       return;
     }
     setIndex((i) => i + 1);
     setSelectedIds([]);
     setChecked(false);
     setIsCorrect(false);
+    setTimedOut(false);
   };
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Progress */}
-      <div className="flex items-center gap-3">
-        <div className="flex-1 h-2 rounded-full bg-slate-200 dark:bg-amoled-elevated overflow-hidden">
-          <motion.div
-            className="h-full bg-indigo-500 rounded-full"
-            initial={false}
-            animate={{ width: `${((index + (checked ? 1 : 0)) / deck.length) * 100}%` }}
-          />
-        </div>
-        <span className="text-xs font-bold tabular-nums text-slate-500 dark:text-slate-400">
-          {index + 1}/{deck.length}
-        </span>
-      </div>
+      <GameHud
+        current={index + (checked ? 1 : 0)}
+        total={deck.length}
+        stageLabel={tier.label}
+        streak={streak}
+        timeLeft={timeLeft}
+        maxTime={tier.timerSeconds ?? 25}
+      />
 
       {/* Prompt */}
       <div className="rounded-3xl bg-slate-50 dark:bg-amoled-surface border border-slate-200/80 dark:border-amoled-border p-5 flex items-center gap-4">
@@ -182,7 +246,7 @@ export const PhraseBuilderGame: React.FC<PhraseBuilderGameProps> = ({
             {current.English}
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Tap tiles in order • Watch out for decoys
+            Dodge {tier.decoyCount} decoy{tier.decoyCount > 1 ? 's' : ''} • Tap words in order
           </p>
         </div>
       </div>
@@ -277,7 +341,11 @@ export const PhraseBuilderGame: React.FC<PhraseBuilderGameProps> = ({
                 )}
                 <div>
                   <p className="font-bold text-sm text-slate-900 dark:text-white">
-                    {isCorrect ? 'Très bien !' : current.French}
+                    {isCorrect
+                      ? 'Très bien !'
+                      : timedOut
+                        ? `Time's up! ${current.French}`
+                        : current.French}
                   </p>
                   {current.Notes && (
                     <p className="text-xs text-slate-600 dark:text-slate-300 mt-1">
@@ -299,7 +367,7 @@ export const PhraseBuilderGame: React.FC<PhraseBuilderGameProps> = ({
             <button
               type="button"
               onClick={handleNext}
-              className="mt-3 w-full min-h-[56px] rounded-2xl bg-indigo-600 text-white font-semibold text-sm flex items-center justify-center gap-2 active:scale-[0.98] transition-transform"
+              className="mt-3 w-full min-h-[54px] rounded-2xl bg-indigo-600 text-white font-semibold text-sm flex items-center justify-center gap-2 active:scale-[0.98] transition-transform"
             >
               {index + 1 >= deck.length ? 'Finish Builder' : 'Next Phrase'}
               <ArrowRight className="w-4 h-4" />

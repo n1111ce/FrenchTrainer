@@ -3,6 +3,7 @@ import { motion } from 'framer-motion';
 import { Image as ImageIcon, Languages } from 'lucide-react';
 import type { GameSessionResult, VocabItem } from '../types';
 import { SpriteIcon } from '../components/SpriteIcon';
+import { GameHud } from '../components/GameHud';
 import { hapticError, hapticSuccess, hapticTap } from '../services/haptics';
 import { speakFrench } from '../services/speech';
 import { shuffle } from '../utils/french';
@@ -12,6 +13,7 @@ interface RefillMatchGameProps {
   queueReview: VocabItem[];
   sprites: Record<string, string>;
   onComplete: (result: GameSessionResult) => void;
+  onProgressUpdate?: (partial: GameSessionResult) => void;
 }
 
 interface SlotEntry {
@@ -21,6 +23,7 @@ interface SlotEntry {
 
 const BOARD_SIZE = 5;
 const TARGET_MATCHES = 12;
+const INITIAL_SECONDS = 60;
 
 function pickWeightedItem(
   queueNew: VocabItem[],
@@ -34,7 +37,6 @@ function pickWeightedItem(
   if (availNew.length === 0) return availReview[Math.floor(Math.random() * availReview.length)];
   if (availReview.length === 0) return availNew[Math.floor(Math.random() * availNew.length)];
 
-  // Weighted 60% queueNew / 40% queueReview
   const pickFromNew = Math.random() < 0.6;
   const pool = pickFromNew ? availNew : availReview;
   return pool[Math.floor(Math.random() * pool.length)];
@@ -45,6 +47,7 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
   queueReview,
   sprites,
   onComplete,
+  onProgressUpdate,
 }) => {
   const uniquePool = useMemo(() => {
     const map = new Map<string, VocabItem>();
@@ -63,14 +66,47 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
 
   const [matchesDone, setMatchesDone] = useState(0);
   const [mistakes, setMistakes] = useState(0);
+  const [streak, setStreak] = useState(0);
+  const [timeLeft, setTimeLeft] = useState(INITIAL_SECONDS);
+  const [timeBonusText, setTimeBonusText] = useState<string | null>(null);
+
   const struggledRef = useRef<Set<string>>(new Set());
   const completedRef = useRef<Set<string>>(new Set());
   const refillTimerRef = useRef<number | null>(null);
+  const finishedRef = useRef(false);
+
+  const buildResult = useCallback(
+    (finalMatches: number, finalMistakes: number): GameSessionResult => {
+      const totalAttempts = finalMatches + finalMistakes;
+      const accuracy = totalAttempts > 0 ? Math.round((finalMatches / totalAttempts) * 100) : 100;
+      const newIds = new Set(queueNew.map((i) => i.ID));
+      const completed = Array.from(completedRef.current);
+      return {
+        gameName: '5×5 Refill Match',
+        accuracy,
+        struggledIds: Array.from(struggledRef.current),
+        completedIds: completed,
+        newCount: completed.filter((id) => newIds.has(id)).length,
+        totalQuestions: Math.max(finalMatches, 1),
+        correctCount: Math.max(0, finalMatches - struggledRef.current.size),
+      };
+    },
+    [queueNew]
+  );
+
+  const finishGame = useCallback(
+    (finalMatches: number, finalMistakes: number) => {
+      if (finishedRef.current) return;
+      finishedRef.current = true;
+      if (refillTimerRef.current) window.clearTimeout(refillTimerRef.current);
+      onComplete(buildResult(finalMatches, finalMistakes));
+    },
+    [buildResult, onComplete]
+  );
 
   const initBoard = useCallback(() => {
     const chosen: VocabItem[] = [];
     const activeIds = new Set<string>();
-
     for (let i = 0; i < initialBoardSize; i++) {
       const picked = pickWeightedItem(queueNew, queueReview, activeIds);
       if (picked) {
@@ -78,7 +114,6 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
         activeIds.add(picked.ID);
       }
     }
-
     setLeftSlots(chosen.map((item) => ({ item, cleared: false })));
     setRightSlots(shuffle(chosen).map((item) => ({ item, cleared: false })));
     setSelectedLeftIdx(null);
@@ -93,27 +128,32 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
     };
   }, [initBoard]);
 
-  const finishGame = useCallback(
-    (finalMatches: number, finalMistakes: number) => {
-      const totalAttempts = finalMatches + finalMistakes;
-      const accuracy = totalAttempts > 0 ? Math.round((finalMatches / totalAttempts) * 100) : 100;
-      const newIds = new Set(queueNew.map((i) => i.ID));
-      const completed = Array.from(completedRef.current);
-      onComplete({
-        gameName: '5×5 Refill Match',
-        accuracy,
-        struggledIds: Array.from(struggledRef.current),
-        completedIds: completed,
-        newCount: completed.filter((id) => newIds.has(id)).length,
-        totalQuestions: finalMatches,
-        correctCount: Math.max(0, finalMatches - struggledRef.current.size),
-      });
-    },
-    [onComplete, queueNew]
-  );
-
-  // Refill 2 cleared pairs after an 800ms pause
+  // 60s Time Attack countdown
   useEffect(() => {
+    const interval = window.setInterval(() => {
+      setTimeLeft((prev) => {
+        if (prev <= 1) {
+          window.clearInterval(interval);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, []);
+
+  useEffect(() => {
+    if (timeLeft === 0 && !finishedRef.current) {
+      finishGame(matchesDone, mistakes);
+    }
+  }, [timeLeft, matchesDone, mistakes, finishGame]);
+
+  const isFever = matchesDone >= 6;
+  const refillDelayMs = isFever ? 600 : 800;
+
+  // Refill 2 cleared pairs after pause
+  useEffect(() => {
+    if (finishedRef.current) return;
     const clearedLeftIndices = leftSlots
       .map((s, idx) => (s.cleared ? idx : -1))
       .filter((idx) => idx !== -1);
@@ -129,14 +169,15 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
       return;
     }
 
-    if (clearedLeftIndices.length >= 2 && clearedRightIndices.length >= 2 && remainingNeeded > activeCount) {
+    if (
+      clearedLeftIndices.length >= 2 &&
+      clearedRightIndices.length >= 2 &&
+      remainingNeeded > activeCount
+    ) {
       if (refillTimerRef.current) window.clearTimeout(refillTimerRef.current);
       refillTimerRef.current = window.setTimeout(() => {
         setLeftSlots((prevLeft) => {
-          const activeIds = new Set(
-            prevLeft.filter((s) => !s.cleared).map((s) => s.item.ID)
-          );
-
+          const activeIds = new Set(prevLeft.filter((s) => !s.cleared).map((s) => s.item.ID));
           const toFillLeft = prevLeft
             .map((s, idx) => (s.cleared ? idx : -1))
             .filter((idx) => idx !== -1)
@@ -150,7 +191,6 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
               activeIds.add(candidate.ID);
             }
           }
-
           if (freshItems.length === 0) return prevLeft;
 
           const nextLeft = [...prevLeft];
@@ -160,7 +200,6 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
             }
           });
 
-          // Place the same fresh items into cleared right slots (shuffled)
           const shuffledFresh = shuffle(freshItems);
           setRightSlots((prevRight) => {
             const toFillRight = prevRight
@@ -178,11 +217,11 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
 
           return nextLeft;
         });
-      }, 800);
+      }, refillDelayMs);
     } else if (matchesDone >= TARGET_MATCHES) {
       finishGame(matchesDone, mistakes);
     }
-  }, [leftSlots, rightSlots, matchesDone, mistakes, queueNew, queueReview, finishGame]);
+  }, [leftSlots, rightSlots, matchesDone, mistakes, queueNew, queueReview, finishGame, refillDelayMs]);
 
   const checkPair = (lIdx: number, rIdx: number) => {
     const leftEntry = leftSlots[lIdx];
@@ -193,27 +232,37 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
       void hapticSuccess();
       completedRef.current.add(leftEntry.item.ID);
       const nextMatches = matchesDone + 1;
+      const nextStreak = streak + 1;
       setMatchesDone(nextMatches);
+      setStreak(nextStreak);
 
-      setLeftSlots((prev) =>
-        prev.map((s, i) => (i === lIdx ? { ...s, cleared: true } : s))
-      );
-      setRightSlots((prev) =>
-        prev.map((s, i) => (i === rIdx ? { ...s, cleared: true } : s))
-      );
+      // Every 3 consecutive clean matches -> +5s Time Bonus!
+      if (nextStreak % 3 === 0) {
+        setTimeLeft((t) => Math.min(INITIAL_SECONDS, t + 5));
+        setTimeBonusText('+5s!');
+        window.setTimeout(() => setTimeBonusText(null), 950);
+      }
+
+      onProgressUpdate?.(buildResult(nextMatches, mistakes));
+
+      setLeftSlots((prev) => prev.map((s, i) => (i === lIdx ? { ...s, cleared: true } : s)));
+      setRightSlots((prev) => prev.map((s, i) => (i === rIdx ? { ...s, cleared: true } : s)));
       setSelectedLeftIdx(null);
       setSelectedRightIdx(null);
 
       if (nextMatches >= TARGET_MATCHES) {
-        setTimeout(() => finishGame(nextMatches, mistakes), 450);
+        window.setTimeout(() => finishGame(nextMatches, mistakes), 400);
       }
     } else {
       void hapticError();
       struggledRef.current.add(leftEntry.item.ID);
       struggledRef.current.add(rightEntry.item.ID);
-      setMistakes((m) => m + 1);
+      const nextMistakes = mistakes + 1;
+      setMistakes(nextMistakes);
+      setStreak(0);
+      onProgressUpdate?.(buildResult(matchesDone, nextMistakes));
       setWrongPair({ left: lIdx, right: rIdx });
-      setTimeout(() => {
+      window.setTimeout(() => {
         setWrongPair(null);
         setSelectedLeftIdx(null);
         setSelectedRightIdx(null);
@@ -257,29 +306,29 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
   }
 
   return (
-    <div className="flex flex-col gap-4">
-      {/* Top Progress + Icons/English Toggle */}
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 flex-1">
-          <div className="flex-1 h-2 rounded-full bg-slate-200 dark:bg-amoled-elevated overflow-hidden">
-            <motion.div
-              className="h-full bg-emerald-500 rounded-full"
-              initial={false}
-              animate={{ width: `${Math.min(100, (matchesDone / TARGET_MATCHES) * 100)}%` }}
-            />
-          </div>
-          <span className="text-xs font-bold tabular-nums text-slate-500 dark:text-slate-400">
-            {matchesDone}/{TARGET_MATCHES}
-          </span>
-        </div>
+    <div className="flex flex-col gap-3.5">
+      <GameHud
+        current={matchesDone}
+        total={TARGET_MATCHES}
+        stageLabel={isFever ? 'Fever Wave • Fast Refill' : 'Time Attack • 60/40'}
+        streak={streak}
+        timeLeft={timeLeft}
+        maxTime={INITIAL_SECONDS}
+        timeBonusText={timeBonusText}
+      />
 
+      {/* Mode Toggle */}
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+          3-streak = <strong className="text-emerald-500">+5s bonus</strong>
+        </span>
         <button
           type="button"
           onClick={() => {
             void hapticTap();
             setRightMode((m) => (m === 'icons' ? 'english' : 'icons'));
           }}
-          className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl text-xs font-semibold bg-slate-100 dark:bg-amoled-elevated border border-slate-200 dark:border-amoled-border text-slate-700 dark:text-slate-200 active:scale-95 transition-transform"
+          className="inline-flex items-center gap-1.5 px-3 min-h-[36px] rounded-xl text-xs font-semibold bg-slate-100 dark:bg-amoled-elevated border border-slate-200 dark:border-amoled-border text-slate-700 dark:text-slate-200 active:scale-95 transition-transform"
         >
           {rightMode === 'icons' ? (
             <>
@@ -297,7 +346,6 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
 
       {/* 5x5 Matching Grid */}
       <div className="grid grid-cols-2 gap-3">
-        {/* Left column: French */}
         <div className="flex flex-col gap-2.5">
           {leftSlots.map((slot, idx) => {
             const isSelected = selectedLeftIdx === idx;
@@ -308,14 +356,14 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
                 layout
                 initial={{ opacity: 0, scale: 0.92 }}
                 animate={{
-                  opacity: slot.cleared ? 0.15 : 1,
+                  opacity: slot.cleared ? 0.14 : 1,
                   scale: slot.cleared ? 0.95 : 1,
                   x: isWrong ? [0, -6, 6, -4, 4, 0] : 0,
                 }}
                 transition={{ duration: 0.22 }}
                 disabled={slot.cleared}
                 onClick={() => handleLeftTap(idx)}
-                className={`min-h-[82px] px-3 py-2 rounded-2xl border text-center flex flex-col items-center justify-center transition-colors ${
+                className={`min-h-[80px] px-3 py-2 rounded-2xl border text-center flex flex-col items-center justify-center transition-colors ${
                   isWrong
                     ? 'bg-rose-500/15 border-rose-500 text-rose-600 dark:text-rose-300'
                     : isSelected
@@ -329,7 +377,6 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
           })}
         </div>
 
-        {/* Right column: Sprite Icons OR English */}
         <div className="flex flex-col gap-2.5">
           {rightSlots.map((slot, idx) => {
             const isSelected = selectedRightIdx === idx;
@@ -340,14 +387,14 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
                 layout
                 initial={{ opacity: 0, scale: 0.92 }}
                 animate={{
-                  opacity: slot.cleared ? 0.15 : 1,
+                  opacity: slot.cleared ? 0.14 : 1,
                   scale: slot.cleared ? 0.95 : 1,
                   x: isWrong ? [0, -6, 6, -4, 4, 0] : 0,
                 }}
                 transition={{ duration: 0.22 }}
                 disabled={slot.cleared}
                 onClick={() => handleRightTap(idx)}
-                className={`min-h-[82px] px-3 py-2 rounded-2xl border flex items-center justify-center transition-colors ${
+                className={`min-h-[80px] px-3 py-2 rounded-2xl border flex items-center justify-center transition-colors ${
                   isWrong
                     ? 'bg-rose-500/15 border-rose-500 text-rose-600 dark:text-rose-300'
                     : isSelected
@@ -356,7 +403,7 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
                 }`}
               >
                 {rightMode === 'icons' ? (
-                  <SpriteIcon item={slot.item} sprites={sprites} size={64} />
+                  <SpriteIcon item={slot.item} sprites={sprites} size={62} />
                 ) : (
                   <span className="font-semibold text-sm text-center leading-snug">
                     {slot.item.English}
@@ -367,10 +414,6 @@ export const RefillMatchGame: React.FC<RefillMatchGameProps> = ({
           })}
         </div>
       </div>
-
-      <p className="text-[11px] text-center text-slate-400 dark:text-slate-500">
-        Clear 2 pairs to refill fresh cards (60% New / 40% Review)
-      </p>
     </div>
   );
 };

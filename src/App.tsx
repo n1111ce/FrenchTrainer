@@ -172,12 +172,16 @@ export const App: React.FC = () => {
     async (payload: GameResultPayload): Promise<'synced' | 'queued' | 'demo'> => {
       const res = await submitGameResult(settings.apiUrl, settings.apiKey, payload);
       setPendingSyncCount(res.pendingCount);
-      if (res.status === 'queued') {
+      if (res.status === 'synced') {
+        showToast('Sheet updated automatically.', 'success');
+        // Silently refresh Dashboard & queues in the background
+        void syncData(settings.apiUrl, settings.apiKey, true);
+      } else if (res.status === 'queued') {
         showToast('Offline — result saved & will sync automatically.', 'warning');
       }
       return res.status;
     },
-    [settings.apiUrl, settings.apiKey, showToast]
+    [settings.apiUrl, settings.apiKey, showToast, syncData]
   );
 
   return (

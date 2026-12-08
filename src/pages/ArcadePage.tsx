@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { motion } from 'framer-motion';
-import { ArrowLeft, BookOpen, Brain, Grid2x2, Puzzle, Zap } from 'lucide-react';
+import { ArrowLeft, BookOpen, Brain, CheckCircle2, Grid2x2, Puzzle, Zap } from 'lucide-react';
 import type { ApiResponse, GameResultPayload, GameSessionResult, PermanentGameId } from '../types';
 import { PretestGuessGame } from '../games/PretestGuessGame';
 import { RefillMatchGame } from '../games/RefillMatchGame';
@@ -30,36 +30,36 @@ const GAME_META: Record<
 > = {
   pretest: {
     title: 'Pretest Guess',
-    description: 'Hear new Box 0 French words and guess the matching icon before studying.',
-    badge: 'Discovery',
+    description: 'Progressive 2 → 4 → 6 icon waves with fr-FR audio and combo streaks.',
+    badge: 'Choices',
     accent: 'bg-sky-500/15 text-sky-500 dark:text-sky-400',
     icon: Zap,
   },
   'refill-match': {
     title: '5×5 Refill Match',
-    description: 'Match French with Icons or English. Every 2 cleared pairs refill 60/40.',
-    badge: 'Speed',
+    description: '60s Time Attack with +5s combo bonuses, Fever Wave refills, and Icons ↔ English.',
+    badge: 'Timed',
     accent: 'bg-emerald-500/15 text-emerald-500 dark:text-emerald-400',
     icon: Grid2x2,
   },
   cloze: {
     title: 'Illustrated Cloze',
-    description: 'Fill the missing expression in real French sentences. Includes hard typing mode.',
-    badge: 'Context',
+    description: '3 progressive stages: 3 choices → 5 choices + peek hint → Type Boss round.',
+    badge: 'Progressive',
     accent: 'bg-amber-500/15 text-amber-500 dark:text-amber-400',
     icon: BookOpen,
   },
   'phrase-builder': {
     title: 'Phrase & Saying Builder',
-    description: 'Assemble shuffled French words into phrases & sayings while dodging decoys.',
-    badge: 'Syntax',
+    description: 'Escalating 1 → 2 → 3 decoy tiles with 25s/20s syntax countdown tiers.',
+    badge: 'Timed + Decoys',
     accent: 'bg-violet-500/15 text-violet-500 dark:text-violet-400',
     icon: Puzzle,
   },
   'visual-recall': {
     title: 'Pure Visual Recall',
-    description: 'Icon-only recall. Type with accent tolerance or reveal and self-grade for SRS.',
-    badge: 'Mastery',
+    description: 'Warm-up → 15s Timed Recall → 10s Lightning Round (typing or self-grade).',
+    badge: 'Lightning',
     accent: 'bg-rose-500/15 text-rose-500 dark:text-rose-400',
     icon: Brain,
   },
@@ -76,20 +76,56 @@ export const ArcadePage: React.FC<ArcadePageProps> = ({
   const [result, setResult] = useState<GameSessionResult | null>(null);
   const [syncState, setSyncState] = useState<'syncing' | 'synced' | 'queued' | 'demo'>('syncing');
 
+  // Track in-progress session so leaving mid-game still auto-syncs to Google Sheets
+  const partialProgressRef = useRef<GameSessionResult | null>(null);
+  const submittedSessionRef = useRef(false);
+
+  const flushPartialProgress = useCallback(() => {
+    const partial = partialProgressRef.current;
+    if (!partial || submittedSessionRef.current || partial.completedIds.length === 0) {
+      return;
+    }
+    submittedSessionRef.current = true;
+    partialProgressRef.current = null;
+    void onSubmitResult({
+      gameName: `${partial.gameName} (Auto-saved)`,
+      accuracy: partial.accuracy,
+      struggledIds: partial.struggledIds,
+      completedIds: partial.completedIds,
+      newCount: partial.newCount,
+    });
+  }, [onSubmitResult]);
+
+  // Auto-flush partial progress if user switches bottom tabs mid-game
+  useEffect(() => {
+    return () => {
+      flushPartialProgress();
+    };
+  }, [flushPartialProgress]);
+
   const allItems = [...data.queueNew, ...data.queueReview];
 
-  const handleComplete = (res: GameSessionResult) => {
-    setResult(res);
-    setSyncState('syncing');
-    void hapticCelebration();
-    void onSubmitResult({
-      gameName: res.gameName,
-      accuracy: res.accuracy,
-      struggledIds: res.struggledIds,
-      completedIds: res.completedIds,
-      newCount: res.newCount,
-    }).then((status) => setSyncState(status));
-  };
+  const handleProgressUpdate = useCallback((partial: GameSessionResult) => {
+    partialProgressRef.current = partial;
+  }, []);
+
+  const handleComplete = useCallback(
+    (res: GameSessionResult) => {
+      submittedSessionRef.current = true;
+      partialProgressRef.current = null;
+      setResult(res);
+      setSyncState('syncing');
+      void hapticCelebration();
+      void onSubmitResult({
+        gameName: res.gameName,
+        accuracy: res.accuracy,
+        struggledIds: res.struggledIds,
+        completedIds: res.completedIds,
+        newCount: res.newCount,
+      }).then((status) => setSyncState(status));
+    },
+    [onSubmitResult]
+  );
 
   if (!activeGame) {
     return (
@@ -99,7 +135,7 @@ export const ArcadePage: React.FC<ArcadePageProps> = ({
             Arcade
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            5 permanent modes synced to your Leitner SRS boxes
+            5 progressive modes • Auto-syncs to FrenchTest1 automatically
           </p>
         </div>
 
@@ -114,6 +150,8 @@ export const ArcadePage: React.FC<ArcadePageProps> = ({
                 type="button"
                 onClick={() => {
                   void hapticTap();
+                  submittedSessionRef.current = false;
+                  partialProgressRef.current = null;
                   setResult(null);
                   setSessionKey((k) => k + 1);
                   onSelectGame(id);
@@ -151,25 +189,33 @@ export const ArcadePage: React.FC<ArcadePageProps> = ({
   return (
     <div className="flex flex-col gap-4 pb-nav-safe">
       {/* Active Game Header */}
-      <div className="flex items-center gap-3">
-        <button
-          type="button"
-          onClick={() => {
-            void hapticTap();
-            setResult(null);
-            onSelectGame(null);
-          }}
-          className="w-11 h-11 rounded-2xl bg-slate-100 dark:bg-amoled-surface border border-slate-200 dark:border-amoled-border flex items-center justify-center text-slate-700 dark:text-slate-200 active:scale-95 transition-transform"
-          aria-label="Back to Arcade"
-        >
-          <ArrowLeft className="w-5 h-5" />
-        </button>
-        <div>
-          <h1 className="text-lg font-extrabold text-slate-900 dark:text-white leading-tight">
-            {meta.title}
-          </h1>
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">{meta.badge} Mode</p>
+      <div className="flex items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <button
+            type="button"
+            onClick={() => {
+              void hapticTap();
+              flushPartialProgress();
+              setResult(null);
+              onSelectGame(null);
+            }}
+            className="w-11 h-11 rounded-2xl bg-slate-100 dark:bg-amoled-surface border border-slate-200 dark:border-amoled-border flex items-center justify-center text-slate-700 dark:text-slate-200 active:scale-95 transition-transform shrink-0"
+            aria-label="Back to Arcade"
+          >
+            <ArrowLeft className="w-5 h-5" />
+          </button>
+          <div className="min-w-0">
+            <h1 className="text-lg font-extrabold text-slate-900 dark:text-white leading-tight truncate">
+              {meta.title}
+            </h1>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">{meta.badge}</p>
+          </div>
         </div>
+
+        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-[10px] font-bold text-emerald-600 dark:text-emerald-400 shrink-0">
+          <CheckCircle2 className="w-3 h-3" />
+          Auto-sync
+        </span>
       </div>
 
       {result ? (
@@ -179,6 +225,8 @@ export const ArcadePage: React.FC<ArcadePageProps> = ({
           sprites={data.sprites}
           syncState={syncState}
           onPlayAgain={() => {
+            submittedSessionRef.current = false;
+            partialProgressRef.current = null;
             setResult(null);
             setSessionKey((k) => k + 1);
           }}
@@ -195,6 +243,7 @@ export const ArcadePage: React.FC<ArcadePageProps> = ({
               queueReview={data.queueReview}
               sprites={data.sprites}
               onComplete={handleComplete}
+              onProgressUpdate={handleProgressUpdate}
             />
           )}
           {activeGame === 'refill-match' && (
@@ -203,6 +252,7 @@ export const ArcadePage: React.FC<ArcadePageProps> = ({
               queueReview={data.queueReview}
               sprites={data.sprites}
               onComplete={handleComplete}
+              onProgressUpdate={handleProgressUpdate}
             />
           )}
           {activeGame === 'cloze' && (
@@ -212,6 +262,7 @@ export const ArcadePage: React.FC<ArcadePageProps> = ({
               sprites={data.sprites}
               accentTolerant={accentTolerant}
               onComplete={handleComplete}
+              onProgressUpdate={handleProgressUpdate}
             />
           )}
           {activeGame === 'phrase-builder' && (
@@ -220,6 +271,7 @@ export const ArcadePage: React.FC<ArcadePageProps> = ({
               queueReview={data.queueReview}
               sprites={data.sprites}
               onComplete={handleComplete}
+              onProgressUpdate={handleProgressUpdate}
             />
           )}
           {activeGame === 'visual-recall' && (
@@ -229,6 +281,7 @@ export const ArcadePage: React.FC<ArcadePageProps> = ({
               sprites={data.sprites}
               accentTolerant={accentTolerant}
               onComplete={handleComplete}
+              onProgressUpdate={handleProgressUpdate}
             />
           )}
         </div>

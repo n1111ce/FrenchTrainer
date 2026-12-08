@@ -1,8 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ArrowRight, CheckCircle2, Eye, Lightbulb, Volume2, XCircle } from 'lucide-react';
 import type { GameSessionResult, VocabItem } from '../types';
 import { SpriteIcon } from '../components/SpriteIcon';
+import { GameHud } from '../components/GameHud';
 import { hapticError, hapticSuccess, hapticTap } from '../services/haptics';
 import { speakFrench } from '../services/speech';
 import { isFrenchAnswerMatch, shuffle } from '../utils/french';
@@ -13,6 +14,17 @@ interface PureVisualRecallGameProps {
   sprites: Record<string, string>;
   accentTolerant: boolean;
   onComplete: (result: GameSessionResult) => void;
+  onProgressUpdate?: (partial: GameSessionResult) => void;
+}
+
+function getRecallStage(index: number) {
+  if (index < 2) {
+    return { label: 'Stage 1 • Warm-up', timerSeconds: null as number | null, allowHint: true };
+  }
+  if (index < 5) {
+    return { label: 'Stage 2 • 15s Recall', timerSeconds: 15, allowHint: true };
+  }
+  return { label: 'Stage 3 • 10s Lightning', timerSeconds: 10, allowHint: false };
 }
 
 export const PureVisualRecallGame: React.FC<PureVisualRecallGameProps> = ({
@@ -21,6 +33,7 @@ export const PureVisualRecallGame: React.FC<PureVisualRecallGameProps> = ({
   sprites,
   accentTolerant,
   onComplete,
+  onProgressUpdate,
 }) => {
   const deck = useMemo(() => {
     const map = new Map<string, VocabItem>();
@@ -35,10 +48,41 @@ export const PureVisualRecallGame: React.FC<PureVisualRecallGameProps> = ({
   const [typedCorrect, setTypedCorrect] = useState(false);
 
   const [correctCount, setCorrectCount] = useState(0);
+  const [streak, setStreak] = useState(0);
   const [struggledIds, setStruggledIds] = useState<string[]>([]);
   const [completedIds, setCompletedIds] = useState<string[]>([]);
 
   const current = deck[index];
+  const stage = getRecallStage(index);
+  const [timeLeft, setTimeLeft] = useState<number | null>(stage.timerSeconds);
+
+  useEffect(() => {
+    setTimeLeft(stage.timerSeconds);
+  }, [index, stage.timerSeconds]);
+
+  useEffect(() => {
+    if (stage.timerSeconds === null || phase !== 'prompt') return;
+    const id = window.setInterval(() => {
+      setTimeLeft((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          window.clearInterval(id);
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [index, stage.timerSeconds, phase]);
+
+  // If timer expires during prompt, auto-reveal into self-grade so user still learns
+  useEffect(() => {
+    if (timeLeft === 0 && phase === 'prompt' && current) {
+      void hapticError();
+      void speakFrench(current.French);
+      setPhase('self-grade');
+    }
+  }, [timeLeft, phase, current]);
 
   if (!current) {
     return (
@@ -52,19 +96,27 @@ export const PureVisualRecallGame: React.FC<PureVisualRecallGameProps> = ({
     .map((w) => (w.length > 1 ? `${w[0]}${'•'.repeat(Math.min(w.length - 1, 5))}` : w))
     .join(' ');
 
+  const buildResult = (
+    nextCorrect: number,
+    nextStruggled: string[],
+    nextCompleted: string[],
+    answeredTotal: number
+  ): GameSessionResult => {
+    const newIds = new Set(queueNew.map((i) => i.ID));
+    return {
+      gameName: 'Pure Visual Recall',
+      accuracy: answeredTotal > 0 ? Math.round((nextCorrect / answeredTotal) * 100) : 100,
+      struggledIds: nextStruggled,
+      completedIds: nextCompleted,
+      newCount: nextCompleted.filter((id) => newIds.has(id)).length,
+      totalQuestions: answeredTotal,
+      correctCount: nextCorrect,
+    };
+  };
+
   const advance = (nextCorrect: number, nextStruggled: string[], nextCompleted: string[]) => {
     if (index + 1 >= deck.length) {
-      const accuracy = Math.round((nextCorrect / deck.length) * 100);
-      const newIds = new Set(queueNew.map((i) => i.ID));
-      onComplete({
-        gameName: 'Pure Visual Recall',
-        accuracy,
-        struggledIds: nextStruggled,
-        completedIds: nextCompleted,
-        newCount: nextCompleted.filter((id) => newIds.has(id)).length,
-        totalQuestions: deck.length,
-        correctCount: nextCorrect,
-      });
+      onComplete(buildResult(nextCorrect, nextStruggled, nextCompleted, deck.length));
       return;
     }
     setIndex((i) => i + 1);
@@ -81,15 +133,24 @@ export const PureVisualRecallGame: React.FC<PureVisualRecallGameProps> = ({
     const ok = isFrenchAnswerMatch(typed, current.French, accentTolerant);
     setTypedCorrect(ok);
     setPhase('typed-feedback');
-    setCompletedIds((prev) => Array.from(new Set([...prev, current.ID])));
+    const nextCompleted = Array.from(new Set([...completedIds, current.ID]));
+    setCompletedIds(nextCompleted);
+
+    let nextCorrect = correctCount;
+    let nextStruggled = struggledIds;
 
     if (ok) {
-      setCorrectCount((c) => c + 1);
+      nextCorrect = correctCount + 1;
+      setCorrectCount(nextCorrect);
+      setStreak((s) => s + 1);
       void hapticSuccess();
     } else {
-      setStruggledIds((prev) => Array.from(new Set([...prev, current.ID])));
+      nextStruggled = Array.from(new Set([...struggledIds, current.ID]));
+      setStruggledIds(nextStruggled);
+      setStreak(0);
       void hapticError();
     }
+    onProgressUpdate?.(buildResult(nextCorrect, nextStruggled, nextCompleted, index + 1));
     void speakFrench(current.French);
   };
 
@@ -109,38 +170,34 @@ export const PureVisualRecallGame: React.FC<PureVisualRecallGameProps> = ({
     if (grade === 'got-it') {
       nextCorrect = correctCount + 1;
       setCorrectCount(nextCorrect);
+      setStreak((s) => s + 1);
       void hapticSuccess();
     } else {
       nextStruggled = Array.from(new Set([...struggledIds, current.ID]));
       setStruggledIds(nextStruggled);
+      setStreak(0);
       void hapticError();
     }
 
+    onProgressUpdate?.(buildResult(nextCorrect, nextStruggled, nextCompleted, index + 1));
     advance(nextCorrect, nextStruggled, nextCompleted);
   };
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Progress */}
-      <div className="flex items-center gap-3">
-        <div className="flex-1 h-2 rounded-full bg-slate-200 dark:bg-amoled-elevated overflow-hidden">
-          <motion.div
-            className="h-full bg-indigo-500 rounded-full"
-            initial={false}
-            animate={{
-              width: `${((index + (phase === 'prompt' ? 0 : 1)) / deck.length) * 100}%`,
-            }}
-          />
-        </div>
-        <span className="text-xs font-bold tabular-nums text-slate-500 dark:text-slate-400">
-          {index + 1}/{deck.length}
-        </span>
-      </div>
+      <GameHud
+        current={index + (phase === 'prompt' ? 0 : 1)}
+        total={deck.length}
+        stageLabel={stage.label}
+        streak={streak}
+        timeLeft={timeLeft}
+        maxTime={stage.timerSeconds ?? 15}
+      />
 
       {/* Visual-only Card */}
       <div className="rounded-3xl bg-slate-50 dark:bg-amoled-surface border border-slate-200/80 dark:border-amoled-border p-6 flex flex-col items-center text-center gap-4">
         <span className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-          Recall the French from the icon
+          {stage.allowHint ? 'Recall the French from the icon' : 'Lightning Round • No hints!'}
         </span>
 
         <SpriteIcon item={current} sprites={sprites} size={136} />
@@ -211,18 +268,20 @@ export const PureVisualRecallGame: React.FC<PureVisualRecallGameProps> = ({
             </button>
           </form>
 
-          <div className="grid grid-cols-2 gap-2.5">
-            <button
-              type="button"
-              onClick={() => {
-                void hapticTap();
-                setShowHint(true);
-              }}
-              className="min-h-[52px] rounded-2xl bg-slate-100 dark:bg-amoled-elevated border border-slate-200 dark:border-amoled-border text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
-            >
-              <Lightbulb className="w-4 h-4 text-amber-500" />
-              First-Letter Hint
-            </button>
+          <div className={`grid gap-2.5 ${stage.allowHint ? 'grid-cols-2' : 'grid-cols-1'}`}>
+            {stage.allowHint && (
+              <button
+                type="button"
+                onClick={() => {
+                  void hapticTap();
+                  setShowHint(true);
+                }}
+                className="min-h-[52px] rounded-2xl bg-slate-100 dark:bg-amoled-elevated border border-slate-200 dark:border-amoled-border text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center justify-center gap-1.5 active:scale-95 transition-transform"
+              >
+                <Lightbulb className="w-4 h-4 text-amber-500" />
+                First-Letter Hint
+              </button>
+            )}
             <button
               type="button"
               onClick={handleReveal}
@@ -296,7 +355,7 @@ export const PureVisualRecallGame: React.FC<PureVisualRecallGameProps> = ({
                 void hapticTap();
                 advance(correctCount, struggledIds, completedIds);
               }}
-              className="w-full min-h-[56px] rounded-2xl bg-indigo-600 text-white font-semibold text-sm flex items-center justify-center gap-2 active:scale-[0.98] transition-transform"
+              className="w-full min-h-[54px] rounded-2xl bg-indigo-600 text-white font-semibold text-sm flex items-center justify-center gap-2 active:scale-[0.98] transition-transform"
             >
               {index + 1 >= deck.length ? 'Finish Recall' : 'Next Card'}
               <ArrowRight className="w-4 h-4" />
